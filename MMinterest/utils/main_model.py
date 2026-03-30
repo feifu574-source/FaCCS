@@ -526,15 +526,13 @@ class ShortVideoStopMainModel(nn.Module):
 class StopLoss(nn.Module):
     def __init__(
         self,
-        alpha_type=0.2,
-        beta_pair=0.1,
-        pair_margin=0.1,
-        gamma_mismatch=0.05,
-        gamma_fatigue=0.05,
-        gamma_exact_stop=0.20,
-        fatigue_cap=0.8,
-        fatigue_binge_cap=0.45,
-        fatigue_repeat_cap=0.35,
+        alpha_type: float = 0.2,
+        beta_pair: float = 0.1,
+        pair_margin: float = 0.1,
+        gamma_mismatch: float = 0.05,
+        gamma_fatigue: float = 0.0,
+        gamma_exact_stop: float = 0.20,
+        probe_weight: float = 0.05,
     ):
         super().__init__()
         self.alpha_type = alpha_type
@@ -543,9 +541,7 @@ class StopLoss(nn.Module):
         self.gamma_mismatch = gamma_mismatch
         self.gamma_fatigue = gamma_fatigue
         self.gamma_exact_stop = gamma_exact_stop
-        self.fatigue_cap = fatigue_cap
-        self.fatigue_binge_cap = fatigue_binge_cap
-        self.fatigue_repeat_cap = fatigue_repeat_cap
+        self.probe_weight = probe_weight
 
     @staticmethod
     def _batch_zscore(x: torch.Tensor) -> torch.Tensor:
@@ -633,92 +629,22 @@ class StopLoss(nn.Module):
             return m_t.new_tensor(0.0)
         return torch.stack(losses).mean()
 
-    def fatigue_proxy_loss(
-        self,
-        outputs: dict,
-        session_stats: torch.Tensor,
-        y_stop: torch.Tensor,
-        is_censor: torch.Tensor,
-    ):
-        if session_stats is None:
-            return outputs["f"].new_tensor(0.0)
-        f = outputs["f"]
-        if f.dim() > 1:
-            f = f.squeeze(-1)
+    def probe_loss(self, probe_pred: torch.Tensor, session_stats: torch.Tensor) -> torch.Tensor:
+        """
+        监督 z_fat 编码会话状态。
+        probe_pred:   [B, 2]  模型预测
+        session_stats:[B, d_s] 会话统计特征（至少8维）
+        targets:
+          [:, 0] = log(depth+1) / log(51)                归一化 session 深度
+          [:, 1] = clamp(recent_sim_count / 5.0, 0, 1)   归一化近期相似内容数
+        """
+        if probe_pred is None or session_stats is None or session_stats.size(-1) < 7:
+            return torch.tensor(0.0, device=probe_pred.device if probe_pred is not None else 'cpu')
         stats = session_stats.float()
-        if stats.size(1) >= 8:
-            f_binge = outputs.get("f_binge", outputs["f"])
-            f_repeat = outputs.get("f_repeat", outputs["f"])
-            if f_binge.dim() > 1:
-                f_binge = f_binge.squeeze(-1)
-            if f_repeat.dim() > 1:
-                f_repeat = f_repeat.squeeze(-1)
-            depth = (torch.log1p(stats[:, 0].clamp(min=0.0)) / math.log1p(150.0)).clamp(min=0.0, max=1.0)
-            total_watch = (torch.log1p(stats[:, 1].clamp(min=0.0)) / math.log1p(1800.0)).clamp(min=0.0, max=1.0)
-            mean_watch = (stats[:, 2].clamp(min=0.0) / 20.0).clamp(min=0.0, max=1.0)
-            last_watch = (stats[:, 3].clamp(min=0.0) / 20.0).clamp(min=0.0, max=1.0)
-            recent_watch = (stats[:, 4].clamp(min=0.0) / 20.0).clamp(min=0.0, max=1.0)
-            skip_rate = stats[:, 5].clamp(min=0.0, max=1.0)
-            recent_sim_count = (stats[:, 6].clamp(min=0.0) / 5.0).clamp(min=0.0, max=1.0)
-            recent_sim_watch = (torch.log1p(stats[:, 7].clamp(min=0.0)) / math.log1p(120.0)).clamp(min=0.0, max=1.0)
-
-            short_recent = 1.0 - recent_watch
-            short_last = 1.0 - last_watch
-            short_mean = 1.0 - mean_watch
-
-            binge_proxy = (
-                0.35 * depth
-                + 0.25 * total_watch
-                + 0.25 * skip_rate
-                + 0.10 * short_recent
-                + 0.05 * short_last
-            ).clamp(min=0.0, max=1.0)
-            repeat_proxy = (
-                0.55 * recent_sim_count
-                + 0.20 * skip_rate
-                + 0.15 * (1.0 - recent_sim_watch)
-                + 0.10 * short_mean
-            ).clamp(min=0.0, max=1.0)
-            total_proxy = (0.60 * binge_proxy + 0.40 * repeat_proxy).clamp(min=0.0, max=1.0)
-
-            prefix_ready = ((stats[:, 0] >= 5.0) | (stats[:, 1] >= 90.0)).float()
-            repeat_ready = (stats[:, 6] >= 1.0).float()
-            observed = (~is_censor.bool()).float()
-
-            binge_weight = 0.30 + 0.50 * prefix_ready + 0.20 * observed
-            repeat_weight = 0.20 + 0.60 * repeat_ready + 0.20 * observed
-            total_weight = 0.25 + 0.55 * prefix_ready + 0.20 * observed
-
-            pred_binge = (f_binge / self.fatigue_binge_cap).clamp(min=1e-4, max=1.0 - 1e-4)
-            pred_repeat = (f_repeat / self.fatigue_repeat_cap).clamp(min=1e-4, max=1.0 - 1e-4)
-            pred_total = (f / self.fatigue_cap).clamp(min=1e-4, max=1.0 - 1e-4)
-
-            l_binge = F.binary_cross_entropy(pred_binge, binge_proxy, reduction='none')
-            l_repeat = F.binary_cross_entropy(pred_repeat, repeat_proxy, reduction='none')
-            l_total = F.binary_cross_entropy(pred_total, total_proxy, reduction='none')
-
-            binge_loss = (l_binge * binge_weight).sum() / binge_weight.sum().clamp(min=1.0)
-            repeat_loss = (l_repeat * repeat_weight).sum() / repeat_weight.sum().clamp(min=1.0)
-            total_loss = (l_total * total_weight).sum() / total_weight.sum().clamp(min=1.0)
-            return 0.35 * binge_loss + 0.45 * repeat_loss + 0.20 * total_loss
-
-        depth = self._batch_zscore(torch.log1p(stats[:, 0].clamp(min=0.0)))
-        total_watch = self._batch_zscore(torch.log1p(stats[:, 1].clamp(min=0.0)))
-        mean_watch = self._batch_zscore(torch.log1p(stats[:, 2].clamp(min=0.0)))
-        last_watch = self._batch_zscore(torch.log1p(stats[:, 3].clamp(min=0.0)))
-        recent_watch = self._batch_zscore(torch.log1p(stats[:, 4].clamp(min=0.0)))
-        skip_rate = self._batch_zscore(stats[:, 5].clamp(min=0.0, max=1.0))
-        proxy_logit = (
-            0.45 * depth
-            + 0.70 * total_watch
-            + 0.25 * mean_watch
-            + 0.30 * last_watch
-            + 0.55 * recent_watch
-            + 0.70 * skip_rate
-        )
-        proxy = torch.sigmoid(proxy_logit)
-        pred = (f / self.fatigue_cap).clamp(min=1e-4, max=1.0 - 1e-4)
-        return F.binary_cross_entropy(pred, proxy)
+        depth_norm = (torch.log1p(stats[:, 0].clamp(min=0.0)) / math.log1p(50.0)).clamp(0.0, 1.0)
+        sim_norm   = (stats[:, 6].clamp(min=0.0) / 5.0).clamp(0.0, 1.0)
+        target = torch.stack([depth_norm, sim_norm], dim=-1)  # [B, 2]
+        return F.mse_loss(probe_pred, target)
 
     def exact_stop_peak_loss(self, outputs: dict, y_stop: torch.Tensor, is_censor: torch.Tensor, seg_mask: torch.Tensor):
         p_stop = outputs["p_stop"]
@@ -778,28 +704,29 @@ class StopLoss(nn.Module):
         seg_mask: torch.Tensor,
         session_stats: torch.Tensor = None,
     ):
-        l_surv = self.survival_loss(outputs["lambda_t"], y_stop, is_censor, seg_mask)
-        l_type = self.type_loss(outputs["type_logits"], behavior_type)
-        l_pair = self.pair_loss(outputs["s_t"], y_stop, is_censor, seg_mask)
+        l_surv     = self.survival_loss(outputs["lambda_t"], y_stop, is_censor, seg_mask)
+        l_type     = self.type_loss(outputs["type_logits"], behavior_type)
+        l_pair     = self.pair_loss(outputs["s_t"], y_stop, is_censor, seg_mask)
         l_mismatch = self.mismatch_peak_loss(outputs["m_t"], y_stop, is_censor, seg_mask)
-        l_fatigue = self.fatigue_proxy_loss(outputs, session_stats, y_stop, is_censor)
+        l_probe    = self.probe_loss(outputs.get("probe_pred"), session_stats)
         self._cached_lambda_t = outputs["lambda_t"]
-        l_exact = self.exact_stop_peak_loss(outputs, y_stop, is_censor, seg_mask)
+        l_exact    = self.exact_stop_peak_loss(outputs, y_stop, is_censor, seg_mask)
         self._cached_lambda_t = None
+
         total = (
             l_surv
-            + self.alpha_type * l_type
-            + self.beta_pair * l_pair
+            + self.alpha_type     * l_type
+            + self.beta_pair      * l_pair
             + self.gamma_mismatch * l_mismatch
-            + self.gamma_fatigue * l_fatigue
+            + self.probe_weight   * l_probe
             + self.gamma_exact_stop * l_exact
         )
         return total, {
-            "loss_total": float(total.detach().cpu()),
-            "loss_survival": float(l_surv.detach().cpu()),
-            "loss_type": float(l_type.detach().cpu()),
-            "loss_pair": float(l_pair.detach().cpu()),
-            "loss_mismatch": float(l_mismatch.detach().cpu()),
-            "loss_fatigue": float(l_fatigue.detach().cpu()),
+            "loss_total":      float(total.detach().cpu()),
+            "loss_survival":   float(l_surv.detach().cpu()),
+            "loss_type":       float(l_type.detach().cpu()),
+            "loss_pair":       float(l_pair.detach().cpu()),
+            "loss_mismatch":   float(l_mismatch.detach().cpu()),
+            "loss_fatigue":    float(l_probe.detach().cpu()),
             "loss_exact_stop": float(l_exact.detach().cpu()),
         }

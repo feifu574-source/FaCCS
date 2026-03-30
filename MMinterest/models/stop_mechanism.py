@@ -25,7 +25,7 @@ def masked_feature_standardize(x: torch.Tensor, mask: torch.Tensor) -> torch.Ten
 # 工具函数：由有效段 mask 生成 progress bucket
 # ---------------------------------------------------------
 # 说明：
-# 1) b_t 是“当前段位于哪个进度阶段”的条件变量，不是停止机制本身。
+# 1) b_t 是"当前段位于哪个进度阶段"的条件变量，不是停止机制本身。
 # 2) 我们按之前讨论的最终版本，把 bucket 主要放在偏差调制层使用，
 #    不提前深度揉进 mismatch / fatigue 头。
 # 3) 这里基于有效段长度做相对进度分桶；padding 段会被 mask 掉。
@@ -48,7 +48,7 @@ class ProgressBucketizer(nn.Module):
         B, T = seg_mask.shape
 
         valid_len = seg_mask.sum(dim=1).clamp(min=1)  # [B]
-        # 每个有效段的“已观看相对进度”，取值约在 (0, 1]
+        # 每个有效段的"已观看相对进度"，取值约在 (0, 1]
         pos_index = torch.cumsum(seg_mask, dim=1)  # padding 后保持不增
         rel_pos = pos_index.float() / valid_len.unsqueeze(1).float()  # [B, T]
 
@@ -93,10 +93,10 @@ class StableProgressBucketizer(nn.Module):
 # ---------------------------------------------------------
 # 输入：h_seg [B, T, d]
 # 输出：m_t [B, T, 1]
-# 含义：当前段由“内容不匹配”驱动的机制强度
+# 含义：当前段由"内容不匹配"驱动的机制强度
 # 说明：
 # - 这里只吃 h_t，不额外拼 c_t，也不提前拼 bucket。
-# - 因为 h_t 已经是“历史内容状态 × 当前段内容”的交互表示。
+# - 因为 h_t 已经是"历史内容状态 × 当前段内容"的交互表示。
 # =========================================================
 class MismatchHead(nn.Module):
     def __init__(self, d_model: int, cue_dim: int = 6, hidden_dim: int = 128, dropout: float = 0.1):
@@ -184,10 +184,10 @@ class FatigueHead(nn.Module):
         nn.init.constant_(self.net[-1].bias, 0.0)
 
     def forward(self, z_fat: torch.Tensor) -> torch.Tensor:
-        “””
+        """
         z_fat: [B, d_fat]
         returns f: [B, 1]
-        “””
+        """
         return self.net(z_fat)
 
 
@@ -223,7 +223,7 @@ class PositionBias(nn.Module):
 # 输出：d_t [B, T, 1]
 # 含义：当前位置在当前视频总长度条件下的时长偏差修正
 # 说明：
-# - 这里显式把“位置偏差”和“时长偏差”拆开。
+# - 这里显式把"位置偏差"和"时长偏差"拆开。
 # - d_t 依赖 (b_t, D)，而 p_t 只依赖 b_t。
 # =========================================================
 class DurationBias(nn.Module):
@@ -260,7 +260,7 @@ class DurationBias(nn.Module):
 # ---------------------------------------------------------
 # 输入：bucket_ids [B, T]
 # 输出：e_t [B, T, 1]
-# 含义：前几段“先试着看几秒”的探索偏差
+# 含义：前几段"先试着看几秒"的探索偏差
 # 说明：
 # - 这里只依赖进度位置，不额外引入新的内容定义。
 # =========================================================
